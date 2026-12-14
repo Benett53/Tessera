@@ -175,6 +175,7 @@ Item {
         // the size it had on its own.
         const plain = w.maximizeMode === 0 && !w.fullScreen && !w.tile;
         const g = (!plain && tr && tr.normal) ? tr.normal : w.frameGeometry;
+        const min = w.minSize;
         return {
             id: wid(w),
             "class": w.resourceClass,
@@ -184,6 +185,10 @@ Item {
             output: w.output ? w.output.name : "",
             x: Math.round(g.x), y: Math.round(g.y),
             w: Math.round(g.width), h: Math.round(g.height),
+            // Tells a program's main window from its small views, see
+            // the service.
+            min_w: min ? Math.round(min.width) : 0,
+            min_h: min ? Math.round(min.height) : 0,
             desktops: desktopIds(w),
             all_desktops: w.onAllDesktops,
             max: w.maximizeMode,

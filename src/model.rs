@@ -145,6 +145,9 @@ pub struct Placement {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// Smallest size the window says it can have, 0 if unknown.
+    pub min_w: i32,
+    pub min_h: i32,
     pub desktops: Vec<String>,
     pub all_desktops: bool,
     /// KWin maximize mode: 0 none, 1 vertical, 2 horizontal, 3 full.

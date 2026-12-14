@@ -2,6 +2,14 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+- A compact view of a program (another title and a different smallest size,
+  such as a mini or summary window) opened with the remembered size of its
+  main window. It now keeps its own size and gets its own entry. Entries saved
+  earlier learn the smallest size the next time the main window is open.
+
 ## 0.2.0 — 2026-11-14
 
 ### Added

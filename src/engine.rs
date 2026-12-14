@@ -77,6 +77,22 @@ fn same_kind(key: &str, slot: &str) -> bool {
     key.is_empty() || slot.is_empty() || title_family(key) == title_family(slot)
 }
 
+/// Whether two windows of a program declare different smallest sizes. Unknown
+/// on either side does not count.
+fn min_size_differs(a: &Placement, b: &Placement) -> bool {
+    let known = |p: &Placement| p.min_w > 0 || p.min_h > 0;
+    known(a) && known(b) && (a.min_w, a.min_h) != (b.min_w, b.min_h)
+}
+
+/// Whether `window` is a different window from the one `slot` was saved for,
+/// such as a compact view next to the main window: the title is of another
+/// kind and the smallest size differs. Either alone is normal, titles change
+/// with the content and smallest sizes with updates or fonts.
+fn other_window(window: &WindowInfo, slot: &Slot) -> bool {
+    !same_kind(&caption_key(&window.caption), &slot.caption_key)
+        && min_size_differs(&window.placement, &slot.placement)
+}
+
 /// What a slot keeps when a window reports in: size and position only change
 /// when the user set them by hand. A program resizing itself, a zone or a
 /// maximised state never replaces what the user chose.
@@ -159,17 +175,19 @@ impl Engine {
             .collect()
     }
 
-    /// The free slot for a window titled `caption`, if there is one.
-    fn free_slot(&self, class: &str, caption: &str, id: &str, since: Option<u64>) -> Option<usize> {
+    /// The free slot for `window`, if there is one.
+    fn free_slot(&self, window: &WindowInfo, since: Option<u64>) -> Option<usize> {
+        let class = &class_key(&window.class);
+        let id = window.id.as_str();
         let app = self.windows.apps.get(class)?;
         let taken = self.claimed(class, id);
-        let key = caption_key(caption);
+        let key = caption_key(&window.caption);
         let free: Vec<usize> = (0..app.slots.len())
             .filter(|i| !taken.contains(i))
             .filter(|i| {
                 since.is_none_or(|since| {
                     self.written
-                        .get(&(class.to_string(), *i))
+                        .get(&(class.clone(), *i))
                         .is_none_or(|&at| at < since)
                 })
             })
@@ -192,8 +210,14 @@ impl Engine {
                 let alone = !self
                     .live
                     .iter()
-                    .any(|(other, live)| other != id && live.class == class);
-                alone.then(|| free.first().copied()).flatten()
+                    .any(|(other, live)| other != id && live.class == *class);
+                alone
+                    .then(|| {
+                        free.iter()
+                            .copied()
+                            .find(|&i| !other_window(window, &app.slots[i]))
+                    })
+                    .flatten()
             })
     }
 
@@ -248,7 +272,7 @@ impl Engine {
             .or_else(|| self.pending.iter().position(|p| p.class == class));
         if let Some(index) = pending {
             let entry = self.pending.remove(index);
-            self.claim(&info.id, &class, &info.caption);
+            self.claim(info);
             return Some(self.restore_for(&entry.placement, true));
         }
 
@@ -263,7 +287,7 @@ impl Engine {
                 })
             }
             AppMode::Remember => {
-                let slot = self.claim(&info.id, &class, &info.caption)?;
+                let slot = self.claim(info)?;
                 if self.paused || !self.settings().remember {
                     return None;
                 }
@@ -283,19 +307,19 @@ impl Engine {
         }
     }
 
-    fn claim(&mut self, id: &str, class: &str, caption: &str) -> Option<usize> {
-        let slot = self.free_slot(class, caption, id, None)?;
-        if let Some(live) = self.live.get_mut(id) {
+    fn claim(&mut self, window: &WindowInfo) -> Option<usize> {
+        let slot = self.free_slot(window, None)?;
+        if let Some(live) = self.live.get_mut(&window.id) {
             live.slot = Some(slot);
         }
         Some(slot)
     }
 
     /// Like `claim`, for a window that is already open.
-    fn claim_late(&mut self, id: &str, class: &str, caption: &str) -> Option<usize> {
-        let since = self.live.get(id).map(|l| l.since);
-        let slot = self.free_slot(class, caption, id, since)?;
-        if let Some(live) = self.live.get_mut(id) {
+    fn claim_late(&mut self, window: &WindowInfo) -> Option<usize> {
+        let since = self.live.get(&window.id).map(|l| l.since);
+        let slot = self.free_slot(window, since)?;
+        if let Some(live) = self.live.get_mut(&window.id) {
             live.slot = Some(slot);
         }
         Some(slot)
@@ -334,7 +358,7 @@ impl Engine {
 
         let mut slot = self.live.get(&info.id).and_then(|l| l.slot);
         if slot.is_none() {
-            slot = self.claim_late(&info.id, &class, &info.caption);
+            slot = self.claim_late(info);
         }
         let taken = self.claimed(&class, &info.id);
         let Some(app) = self.windows.apps.get_mut(&class) else {
@@ -349,6 +373,16 @@ impl Engine {
             return;
         }
         let index = match slot {
+            // The window turned into another kind while open (a switch to a
+            // compact view): what was saved for it stays as it was.
+            Some(index)
+                if app
+                    .slots
+                    .get(index)
+                    .is_some_and(|slot| other_window(info, slot)) =>
+            {
+                return;
+            }
             Some(index) if index < app.slots.len() => index,
             _ if app.slots.len() < MAX_SLOTS => {
                 app.slots.push(Slot::default());
@@ -712,6 +746,59 @@ mod tests {
         );
         let (moves, _) = engine.plan_restore(&snapshot);
         assert!(moves[0].1.force_geometry);
+    }
+
+    fn smallest(mut info: WindowInfo, min_w: i32, min_h: i32) -> WindowInfo {
+        info.placement.min_w = min_w;
+        info.placement.min_h = min_h;
+        info
+    }
+
+    fn full(id: &str) -> WindowInfo {
+        smallest(window(id, "tool", "Tool Manager", 100), 640, 420)
+    }
+
+    fn compact(id: &str) -> WindowInfo {
+        let info = smallest(window(id, "tool", "Tool – Mini view", 0), 220, 150);
+        by_program(info, 300, 200)
+    }
+
+    #[test]
+    fn a_compact_view_does_not_get_the_main_windows_size() {
+        let mut engine = Engine::default();
+        engine.opened(&full("a"));
+        engine.closed(&full("a"));
+        assert!(engine.opened(&compact("b")).is_none());
+        engine.closed(&compact("b"));
+        // Each kind has its own slot from now on.
+        assert_eq!(engine.windows.apps["tool"].slots.len(), 2);
+        assert_eq!(engine.opened(&full("c")).unwrap().placement.w, 800);
+        engine.closed(&full("c"));
+        assert_eq!(engine.opened(&compact("d")).unwrap().placement.w, 300);
+    }
+
+    #[test]
+    fn switching_to_a_compact_view_keeps_the_main_windows_slot() {
+        let mut engine = Engine::default();
+        engine.opened(&full("a"));
+        engine.changed(&full("a"));
+        engine.closed(&compact("a"));
+        let slot = &engine.windows.apps["tool"].slots[0];
+        assert_eq!(slot.caption_key, "tool manager");
+        assert_eq!((slot.placement.w, slot.placement.min_w), (800, 640));
+        assert_eq!(engine.opened(&full("b")).unwrap().placement.w, 800);
+    }
+
+    #[test]
+    fn a_changed_title_or_smallest_size_alone_keeps_the_slot() {
+        let mut engine = Engine::default();
+        engine.opened(&full("a"));
+        engine.closed(&full("a"));
+        let song = smallest(window("b", "tool", "Artist - Song", 0), 640, 420);
+        assert!(engine.opened(&song).is_some());
+        engine.closed(&song);
+        let updated = smallest(window("c", "tool", "Artist - Song", 0), 700, 500);
+        assert!(engine.opened(&updated).is_some());
     }
 
     #[test]
