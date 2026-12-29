@@ -2,6 +2,18 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.3.0 — 2026-12-30
+
+### Added
+- Named arrangements can restore automatically when switching monitor setups.
+  Enable "Restore on screen change" in Arrangements.
+
+### Fixed
+- Programmatic moves and resizes no longer overwrite the last manual geometry.
+- Failed saves are retried every two seconds and shown in the window.
+- Arrangement restore matches window titles before assigning remaining windows
+  by application.
+
 ## 0.2.1 — 2026-12-14
 
 ### Fixed

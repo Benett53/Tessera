@@ -50,6 +50,14 @@ pub struct Shared {
 
 type Result<T> = std::result::Result<T, String>;
 
+fn save_failed(label: &str, result: Result<()>, errors: &mut Vec<String>) -> bool {
+    if let Err(reason) = result {
+        errors.push(format!("{label}: {reason}"));
+        return true;
+    }
+    false
+}
+
 impl Shared {
     fn new(engine: Engine) -> Self {
         let (commands_tx, commands_rx) = async_channel::unbounded();
@@ -155,23 +163,35 @@ impl Shared {
 
     pub fn flush(&self) {
         let mut engine = self.engine();
+        let mut errors = Vec::new();
         if engine.dirty_config {
-            engine.dirty_config = false;
-            if let Err(e) = store::save(&store::config_path(), &engine.config) {
-                eprintln!("tessera: saving settings failed: {e}");
-            }
+            engine.dirty_config = save_failed(
+                "settings",
+                store::save(&store::config_path(), &engine.config),
+                &mut errors,
+            );
         }
         if engine.dirty_windows {
-            engine.dirty_windows = false;
-            if let Err(e) = store::save(&store::windows_path(), &engine.windows) {
-                eprintln!("tessera: saving windows failed: {e}");
-            }
+            engine.dirty_windows = save_failed(
+                "windows",
+                store::save(&store::windows_path(), &engine.windows),
+                &mut errors,
+            );
         }
         if engine.dirty_snapshots {
-            engine.dirty_snapshots = false;
-            if let Err(e) = store::save(&store::snapshots_path(), &engine.snapshots) {
-                eprintln!("tessera: saving arrangements failed: {e}");
+            engine.dirty_snapshots = save_failed(
+                "arrangements",
+                store::save(&store::snapshots_path(), &engine.snapshots),
+                &mut errors,
+            );
+        }
+        let error = (!errors.is_empty()).then(|| errors.join(", "));
+        if engine.save_error != error {
+            if let Some(message) = &error {
+                eprintln!("tessera: saving failed: {message}");
             }
+            engine.save_error = error;
+            engine.bump();
         }
     }
 
@@ -200,7 +220,13 @@ impl Shared {
                 } else {
                     snapshot.name.clone()
                 };
-                *existing = Snapshot { name, ..snapshot };
+                let auto_restore = existing.auto_restore
+                    && crate::engine::same_screens(&existing.screens, &snapshot.screens);
+                *existing = Snapshot {
+                    name,
+                    auto_restore,
+                    ..snapshot
+                };
             }
             None => items.push(snapshot),
         }
@@ -444,6 +470,9 @@ impl Shared {
                 let (placed, missing) = self.restore_snapshot(&id)?;
                 return Ok(Response::Restored { placed, missing });
             }
+            Request::SetAutoRestore { id, enabled } => {
+                self.engine().set_auto_restore(&id, enabled)?;
+            }
             Request::RenameSnapshot { id, name } => {
                 let mut engine = self.engine();
                 if let Some(s) = engine.snapshots.items.iter_mut().find(|s| s.id == id) {
@@ -580,8 +609,7 @@ impl Iface {
     async fn topology(&self, json: String) {
         if let Some(topology) = parse::<Topology>(&json) {
             let mut engine = self.shared.engine();
-            engine.topology = topology;
-            engine.bump();
+            engine.update_topology(topology, Instant::now());
         }
         self.shared.send(json!({ "cmd": "zones" }));
     }
@@ -740,6 +768,12 @@ pub fn run() -> std::result::Result<(), String> {
             tray::refresh(handle);
         }
 
+        let profile = shared.engine().due_profile(Instant::now());
+        if let Some(id) = profile
+            && let Err(error) = shared.restore_snapshot(&id)
+        {
+            eprintln!("tessera: automatic restore failed: {error}");
+        }
         if last_flush.elapsed() > Duration::from_secs(2) {
             last_flush = Instant::now();
             shared.flush();

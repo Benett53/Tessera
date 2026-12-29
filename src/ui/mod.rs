@@ -432,6 +432,13 @@ impl eframe::App for TesseraApp {
                     }),
             )
             .show(ui, |ui| {
+                if let Some(error) = self.state.as_ref().and_then(|s| s.save_error.as_ref()) {
+                    ui.colored_label(
+                        palette.danger,
+                        format!("Could not save {error}. Retrying every two seconds."),
+                    );
+                    ui.add_space(8.0);
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .id_salt(self.page as u8)

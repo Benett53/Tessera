@@ -38,6 +38,17 @@ open where its window was last closed.
 
 ![Arrangements](docs/arrangements.png)
 
+### Monitor profiles
+
+In Arrangements, enable **Restore on screen change** on a named arrangement.
+Tessera waits two seconds after a screen change and matches output names,
+monitor models, positions and logical sizes. Selecting another arrangement
+for the same setup replaces the previous selection. Updating the arrangement
+on different screens clears its selection.
+
+Profiles are off by default. They do not run at startup or while paused.
+The existing option to start missing programs also applies to profiles.
+
 ## Requirements
 
 KDE Plasma 6 (KWin) on Wayland or X11. Other desktops are not supported: on

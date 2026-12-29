@@ -7,6 +7,7 @@
 //! so a mail client's composer and main window do not swap places.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::model::*;
 
@@ -49,6 +50,9 @@ pub struct Engine {
     /// slot another window wrote while it was open: that slot belongs to the
     /// other window, which has just closed.
     written: HashMap<(String, usize), u64>,
+    pub save_error: Option<String>,
+    profile_deadline: Option<Instant>,
+    stable_screens: Option<Vec<Screen>>,
     pub dirty_config: bool,
     pub dirty_windows: bool,
     pub dirty_snapshots: bool,
@@ -110,6 +114,11 @@ pub fn merge_placement(old: &Placement, new: &Placement) -> Placement {
         merged.user_size = true;
     }
     merged
+}
+
+pub fn same_screens(a: &[Screen], b: &[Screen]) -> bool {
+    // KWin output names are unique, enumeration order is not stable.
+    a.len() == b.len() && a.iter().all(|screen| b.contains(screen))
 }
 
 impl Engine {
@@ -422,12 +431,72 @@ impl Engine {
         classes
     }
 
+    pub fn set_auto_restore(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        let items = &mut self.snapshots.items;
+        let screens = items
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or("This arrangement no longer exists.")?
+            .screens
+            .clone();
+        if enabled && screens.is_empty() {
+            return Err("Update this arrangement to capture its screens first.".into());
+        }
+        for item in items {
+            if item.id == id {
+                item.auto_restore = enabled;
+            } else if enabled && same_screens(&item.screens, &screens) {
+                item.auto_restore = false;
+            }
+        }
+        self.dirty_snapshots = true;
+        self.bump();
+        Ok(())
+    }
+
+    pub fn update_topology(&mut self, topology: Topology, now: Instant) {
+        if !same_screens(&self.topology.screens, &topology.screens) {
+            // The first report establishes a baseline. Ignore temporary empty
+            // output lists and coalesce the events from docking a laptop.
+            self.profile_deadline = None;
+            if !topology.screens.is_empty() {
+                match &self.stable_screens {
+                    None => self.stable_screens = Some(topology.screens.clone()),
+                    Some(old) if !same_screens(old, &topology.screens) => {
+                        self.profile_deadline = Some(now + Duration::from_secs(2));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.topology = topology;
+        self.bump();
+    }
+
+    pub fn due_profile(&mut self, now: Instant) -> Option<String> {
+        if now < self.profile_deadline? {
+            return None;
+        }
+        self.profile_deadline = None;
+        let screens = &self.topology.screens;
+        self.stable_screens = Some(screens.clone());
+        if self.paused {
+            return None;
+        }
+        self.snapshots
+            .items
+            .iter()
+            .find(|s| s.auto_restore && same_screens(&s.screens, screens))
+            .map(|s| s.id.clone())
+    }
+
     /// Turn the script's list of windows into an arrangement.
     pub fn snapshot_from(&self, id: String, name: String, windows: &[WindowInfo]) -> Snapshot {
         Snapshot {
             id,
             name,
             created: now(),
+            auto_restore: false,
             screens: self.topology.screens.clone(),
             windows: windows
                 .iter()
@@ -451,29 +520,26 @@ impl Engine {
     ) -> (Vec<(String, Restore)>, Vec<SnapshotWindow>) {
         let mut used: Vec<String> = Vec::new();
         let mut moves = Vec::new();
-        let mut missing = Vec::new();
         let mut candidates: Vec<(&String, &Live)> = self.live.iter().collect();
         candidates.sort_by(|a, b| a.0.cmp(b.0));
-        for entry in &snapshot.windows {
-            let key = caption_key(&entry.caption);
-            let open = |exact: bool| {
-                candidates
-                    .iter()
-                    .find(|(id, live)| {
-                        live.class == entry.class
-                            && !used.contains(id)
-                            && (!exact || caption_key(&live.caption) == key)
-                    })
-                    .map(|(id, _)| (*id).clone())
-            };
-            match open(true).or_else(|| open(false)) {
-                Some(id) => {
-                    used.push(id.clone());
-                    moves.push((id, self.restore_for(&entry.placement, true)));
-                }
-                None => missing.push(entry.clone()),
-            }
+        // Reserve all title matches before using any class-only fallback.
+        let mut remaining: Vec<_> = snapshot.windows.iter().collect();
+        for exact in [true, false] {
+            remaining.retain(|entry| {
+                let key = caption_key(&entry.caption);
+                let Some((id, _)) = candidates.iter().find(|(id, live)| {
+                    live.class == entry.class
+                        && !used.contains(id)
+                        && (!exact || caption_key(&live.caption) == key)
+                }) else {
+                    return true;
+                };
+                used.push((*id).clone());
+                moves.push(((*id).clone(), self.restore_for(&entry.placement, true)));
+                false
+            });
         }
+        let missing: Vec<_> = remaining.into_iter().cloned().collect();
         let until = now() + PENDING_SECS;
         self.pending = missing
             .iter()
@@ -501,6 +567,7 @@ impl Engine {
             conflicts: Vec::new(),
             paused: self.paused,
             data_dir: String::new(),
+            save_error: self.save_error.clone(),
         }
     }
 }
@@ -808,5 +875,81 @@ mod tests {
         assert_eq!(title_family("steam"), "steam");
         assert!(same_kind("", "steam"));
         assert!(!same_kind("friends list", "steam"));
+    }
+
+    #[test]
+    fn exact_title_wins_over_an_earlier_class_match() {
+        let mut engine = Engine::default();
+        let a = window("a", "kate", "Alpha", 100);
+        let b = window("b", "kate", "Beta", 500);
+        let snapshot = engine.snapshot_from("work".into(), String::new(), &[a.clone(), b.clone()]);
+        engine.opened(&b);
+        let (moves, missing) = engine.plan_restore(&snapshot);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].1.placement.x, 500);
+        assert_eq!(missing[0].caption, "Alpha");
+        assert_eq!(engine.opened(&a).unwrap().placement.x, 100);
+    }
+
+    fn topology(names: &[&str]) -> Topology {
+        Topology {
+            screens: names
+                .iter()
+                .map(|name| Screen {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn profiles_are_opt_in_and_unique_per_screen_setup() {
+        let mut e = Engine::default();
+        let old: Snapshot =
+            serde_json::from_str(r#"{"id":"a","screens":[{"name":"A"},{"name":"B"}]}"#).unwrap();
+        assert!(!old.auto_restore);
+        e.snapshots.items.push(old);
+        e.topology = topology(&["B", "A"]);
+        e.snapshots
+            .items
+            .push(e.snapshot_from("b".into(), String::new(), &[]));
+        e.set_auto_restore("a", true).unwrap();
+        e.set_auto_restore("b", true).unwrap();
+        assert!(!e.snapshots.items[0].auto_restore);
+        assert!(e.snapshots.items[1].auto_restore);
+        e.set_auto_restore("b", false).unwrap();
+        assert!(e.snapshots.items.iter().all(|s| !s.auto_restore));
+    }
+
+    #[test]
+    fn profiles_only_run_once_after_a_stable_change() {
+        let mut e = Engine::default();
+        let t = Instant::now();
+        let after = |secs| t + Duration::from_secs(secs);
+        e.update_topology(topology(&["A", "B"]), t);
+        e.snapshots
+            .items
+            .push(e.snapshot_from("desk".into(), String::new(), &[]));
+        e.set_auto_restore("desk", true).unwrap();
+        assert_eq!(e.due_profile(after(3)), None);
+        e.update_topology(topology(&["A"]), after(4));
+        e.update_topology(topology(&["B", "A"]), after(5));
+        assert_eq!(e.due_profile(after(7)), None);
+        e.update_topology(topology(&["A"]), after(8));
+        assert_eq!(e.due_profile(after(10)), None);
+        e.update_topology(topology(&[]), after(11));
+        e.update_topology(topology(&["B", "A"]), after(12));
+        assert_eq!(e.due_profile(after(13)), None);
+        assert_eq!(e.due_profile(after(14)).as_deref(), Some("desk"));
+        assert_eq!(e.due_profile(after(15)), None);
+        e.update_topology(topology(&["B"]), after(16));
+        assert_eq!(e.due_profile(after(18)), None);
+        e.paused = true;
+        e.update_topology(topology(&["A", "B"]), after(19));
+        assert_eq!(e.due_profile(after(21)), None);
+        e.paused = false;
+        assert_eq!(e.due_profile(after(22)), None);
     }
 }

@@ -104,7 +104,7 @@ Item {
             const list = [];
             const all = Workspace.windows;
             for (let i = 0; i < all.length; i++) {
-                if (managed(all[i])) list.push(info(all[i]));
+                if (managed(all[i])) list.push(info(all[i], true));
             }
             call("Report", ["snapshot:" + m.req, JSON.stringify(list)]);
             break;
@@ -169,12 +169,16 @@ Item {
         };
     }
 
-    function info(w) {
+    function info(w, snapshot) {
         const tr = trackers[wid(w)];
         // A zone or maximising decides the size then, not the window: report
         // the size it had on its own.
         const plain = w.maximizeMode === 0 && !w.fullScreen && !w.tile;
         const g = (!plain && tr && tr.normal) ? tr.normal : w.frameGeometry;
+        // Arrangements capture the current layout. Only slot reports use
+        // the last manual coordinates, even if the app resized before save.
+        const pos = (!snapshot && tr && tr.userPos) || null;
+        const size = (!snapshot && tr && tr.userSize) || null;
         const min = w.minSize;
         return {
             id: wid(w),
@@ -182,9 +186,9 @@ Item {
             desktop_file: w.desktopFileName || "",
             caption: w.caption || "",
             pid: w.pid,
-            output: w.output ? w.output.name : "",
-            x: Math.round(g.x), y: Math.round(g.y),
-            w: Math.round(g.width), h: Math.round(g.height),
+            output: pos ? pos.output : (w.output ? w.output.name : ""),
+            x: Math.round(pos ? pos.x : g.x), y: Math.round(pos ? pos.y : g.y),
+            w: Math.round(size ? size.width : g.width), h: Math.round(size ? size.height : g.height),
             // Tells a program's main window from its small views, see
             // the service.
             min_w: min ? Math.round(min.width) : 0,
@@ -198,8 +202,8 @@ Item {
             tile: tileRef(w),
             // Only what the user changed by hand counts as remembered size and
             // position; programs keep sizing themselves otherwise.
-            user_pos: tr ? tr.userPos : false,
-            user_size: tr ? tr.userSize : false
+            user_pos: !!pos,
+            user_size: !!size
         };
     }
 
@@ -875,8 +879,8 @@ Item {
             property int holdRound: 0
             property bool userMoving: false
             // Set once the user has moved or resized the window by hand.
-            property bool userPos: false
-            property bool userSize: false
+            property var userPos: null
+            property var userSize: null
             property var moveStart: null
             // Automatic tiling: taken out by hand, the size before tiling,
             // where the tiling last put it, and a size it keeps insisting on.
@@ -980,12 +984,12 @@ Item {
                     if (tracker.plainState()) {
                         const g = tracker.win.frameGeometry;
                         const s = tracker.moveStart;
-                        if (!s) {
-                            tracker.userPos = true;
-                        } else {
-                            if (Math.abs(g.x - s.x) > 2 || Math.abs(g.y - s.y) > 2) tracker.userPos = true;
-                            if (Math.abs(g.width - s.width) > 2 || Math.abs(g.height - s.height) > 2) tracker.userSize = true;
+                        if (!s || Math.abs(g.x - s.x) > 2 || Math.abs(g.y - s.y) > 2) {
+                            const output = tracker.win.output;
+                            tracker.userPos = { x: g.x, y: g.y, output: output ? output.name : "" };
                         }
+                        if (s && (Math.abs(g.width - s.width) > 2 || Math.abs(g.height - s.height) > 2))
+                            tracker.userSize = { width: g.width, height: g.height };
                     }
                     tracker.moveStart = null;
                     tracker.changed();

@@ -163,6 +163,20 @@ impl TesseraApp {
                 detail.push_str(" · Meta+Ctrl+Alt+S / R");
             }
             ui.label(RichText::new(detail).size(12.5).color(palette.text_dim));
+            if !snapshot.screens.is_empty() && snapshot.id != QUICK_ID {
+                let mut enabled = snapshot.auto_restore;
+                let screens = snapshot
+                    .screens
+                    .iter()
+                    .map(|s| format!("{} ({}×{})", s.name, s.w, s.h))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if ui.checkbox(&mut enabled, "Restore on screen change")
+                    .on_hover_text(format!("When switching to {screens}. Replaces any other automatic arrangement for these screens. Updating on different screens disables this option."))
+                    .changed() {
+                    self.send(Request::SetAutoRestore { id: snapshot.id.clone(), enabled }, None);
+                }
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if widgets::button(ui, &palette, "Restore", Kind::Primary).clicked() {

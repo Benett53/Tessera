@@ -261,6 +261,7 @@ pub struct Snapshot {
     pub created: u64,
     pub screens: Vec<Screen>,
     pub windows: Vec<SnapshotWindow>,
+    pub auto_restore: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -336,6 +337,7 @@ pub struct StateView {
     pub conflicts: Vec<Conflict>,
     pub paused: bool,
     pub data_dir: String,
+    pub save_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -388,6 +390,10 @@ pub enum Request {
     },
     RestoreSnapshot {
         id: String,
+    },
+    SetAutoRestore {
+        id: String,
+        enabled: bool,
     },
     RenameSnapshot {
         id: String,
